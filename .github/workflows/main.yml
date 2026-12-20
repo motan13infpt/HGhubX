@@ -1,70 +1,164 @@
-name: Android check (debug apk)
+# Android APK 打包（独立工作流，零配置可跑）
+#
+# 与仓库自带的 release.yml 区别：
+#   * release.yml 的「签名 APK」步骤强制要求 4 个 Secrets，没配就 exit 1
+#   * 本文件在没有 Secrets 时，用 keytool 现场生成一个临时 keystore 自签名，
+#     APK 可直接安装；配了 Secrets 则自动改用正式 keystore
+#
+# 用法：GitHub → Actions → Android APK → Run workflow
+name: Android APK
+
 on:
   workflow_dispatch:
+    inputs:
+      abi:
+        description: "ABI：arm64 = 现代真机（省时省体积）；all = arm64 + armv7 + x86_64"
+        type: choice
+        default: arm64
+        options: [arm64, all]
+      tag:
+        description: "版本号（留空 = 用 src-tauri/tauri.conf.json 里的版本）"
+        type: string
+        default: ""
+  push:
+    tags: ["v*"]
+
+env:
+  CI: "true"
+  # 与 release.yml 的 quick 模式一致：thin LTO + 4 codegen 单元，编译快一倍
+  CARGO_PROFILE_RELEASE_LTO: thin
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
 
 jobs:
   android:
-    name: Android build only
+    name: Android APK
     runs-on: ubuntu-latest
     timeout-minutes: 60
-
     steps:
       - uses: actions/checkout@v7
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
+      - name: 版本号对齐 tag
+        id: ver
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            V="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            V="${{ inputs.tag }}"
+            V="${V#v}"
+          else
+            V="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          fi
+          # 版本号 + Android versionCode 一起写（Tauri 会忽略 +hg.N 后缀）
+          node scripts/set-version.mjs "$V"
+          CODE="$(node -p "require('./src-tauri/tauri.conf.json').bundle.android.versionCode")"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "versionCode=$CODE" >> "$GITHUB_OUTPUT"
+          echo "versionName=$V  versionCode=$CODE"
+
+      - uses: pnpm/action-setup@v6
         with:
           version: 10
-
-      - name: Setup Node
-        uses: actions/setup-node@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
-
-      - name: Setup JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
+          distribution: temurin
           java-version: "17"
-          distribution: "temurin"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      # ubuntu runner 自带 Android SDK，不走 android-actions/setup-android（license 交互会卡住）
+      - name: 准备 Android SDK / NDK
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          "$SDKM" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+          echo "NDK_HOME=$SDK/ndk/28.2.13676358" >> "$GITHUB_ENV"
 
-      - name: Setup Android NDK
-        uses: nttld/setup-ndk@v1
-        id: setup-ndk
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          ndk-version: r26d
-          link-to-sdk: true
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
-
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2.9.3
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: swatinem/rust-cache@v2.9.3
         continue-on-error: true
         timeout-minutes: 8
         with:
           workspaces: src-tauri -> target
           key: android
 
-      - name: Install frontend deps
-        run: pnpm install --frozen-lockfile
+      - run: pnpm install --frozen-lockfile
 
-      - name: Init Tauri Android (ci)
+      - name: 生成 Android 工程
         run: pnpm tauri android init --ci
 
-      - name: Build debug APK
-        env:
-          NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
-        run: pnpm tauri android build --debug --apk
+      - name: 编译 APK（按 ABI 分包）
+        run: |
+          ABI="${{ inputs.abi || 'arm64' }}"
+          if [ "$ABI" = "all" ]; then
+            TARGETS="aarch64 armv7 x86_64"
+          else
+            TARGETS="aarch64"
+          fi
+          echo "ABI=$ABI targets: $TARGETS"
+          pnpm tauri android build --apk --split-per-abi --target $TARGETS
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v7
+      - name: 签名 APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          BT="$(ls "$ANDROID_SDK_ROOT/build-tools" | sort -V | tail -1)"
+          APKSIGNER="$ANDROID_SDK_ROOT/build-tools/$BT/apksigner"
+
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "使用 Secrets 里的正式 keystore 签名"
+            KS="$RUNNER_TEMP/release.keystore"
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
+            ALIAS="${KEY_ALIAS:?缺少 ANDROID_KEY_ALIAS}"
+            SPASS="${STORE_PASSWORD:?缺少 ANDROID_KEYSTORE_PASSWORD}"
+            KPASS="${KEY_PASSWORD:-$STORE_PASSWORD}"
+          else
+            echo "::warning::未配置 ANDROID_KEY_BASE64，改用临时 keystore 签名：APK 可直接安装，但签名与正式版不同，无法覆盖安装官方包"
+            KS="$RUNNER_TEMP/temp.keystore"
+            ALIAS="hghubx"
+            SPASS="hghubx123"
+            KPASS="hghubx123"
+            keytool -genkeypair -v -keystore "$KS" -alias "$ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$SPASS" -keypass "$KPASS" \
+              -dname "CN=HGhubX, OU=Dev, O=HGhubX, L=NA, ST=NA, C=CN"
+          fi
+
+          mkdir -p artifacts
+          found=0
+          for f in $(find src-tauri/gen/android/app/build/outputs/apk -name '*-release*.apk'); do
+            abi="$(basename "$(dirname "$(dirname "$f")")")"
+            out="artifacts/HGhubX_${VERSION}_${abi}.apk"
+            "$APKSIGNER" sign \
+              --ks "$KS" --ks-key-alias "$ALIAS" \
+              --ks-pass "pass:$SPASS" --key-pass "pass:$KPASS" \
+              --v4-signing-enabled false \
+              --out "$out" "$f"
+            "$APKSIGNER" verify --print-certs "$out" | head -3
+            found=$((found+1))
+          done
+          rm -f "$KS"
+          if [ "$found" -eq 0 ]; then echo "::error::没有找到 release APK"; exit 1; fi
+
+          # 打一下实际写进 APK 的 versionCode，升级链对不对看这行
+          AAPT2="$(ls "$ANDROID_SDK_ROOT"/build-tools/*/aapt2 | sort -V | tail -1)"
+          for a in artifacts/*.apk; do "$AAPT2" dump badging "$a" | grep -m1 "^package:"; done
+          ls -lh artifacts
+
+      - uses: actions/upload-artifact@v7
         with:
-          name: android-debug-apk
-          path: src-tauri/gen/android/app/build/outputs/apk/debug/*.apk
+          name: HGhubX-android-${{ steps.ver.outputs.version }}
+          path: artifacts/*.apk
           if-no-files-found: error
