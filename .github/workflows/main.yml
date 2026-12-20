@@ -1,31 +1,27 @@
-name: Build Android APK
-
+name: Build Tauri Android APK
 on:
   push:
     branches: [ main ]
-  workflow_dispatch: # 允许手动触发
+  workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - name: Setup Node
+        uses: actions/setup-node@v4
         with:
-          java-version: '17'
-          distribution: 'temurin'
+          node-version: 20
 
-      - name: Build APK
-        uses: gradle/gradle-build-action@v3
+      - name: Setup Rust
+        uses: actions-rs/toolchain@v1
         with:
-          tasks: assembleDebug
+          toolchain: stable
+          target: aarch64-linux-android, armv7-linux-androideabi
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
+      - name: Install Android deps
+        uses: tauri-apps/tauri-action@v0
         with:
-          name: debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          args: android build --debug
